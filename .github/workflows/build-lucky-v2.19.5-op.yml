@@ -1,0 +1,339 @@
+name: build-lucky-v2.19.5-op
+
+on:
+  push:
+    branches:
+      - main
+      - v3
+    # 打 v 开头的标签时也跑一遍流水线，构建完直接把 apk 传到该标签的 release。
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      lucky_version:
+        description: 要编译的 lucky 主程序版本
+        required: false
+        default: "2.19.5"
+        type: string
+      luci_version:
+        description: 要编译的 luci-app-lucky 界面版本
+        required: false
+        default: "3.0.0"
+        type: string
+      release_tag:
+        description: 上传到的 release 标签；留空则优先用 v<lucky 版本>，再退回仓库里最新的 release
+        required: false
+        default: ""
+        type: string
+
+# 默认只读；只有 release 那个 job 单独声明 contents: write。
+permissions:
+  contents: read
+
+jobs:
+  static-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install static-check dependencies
+        run: sudo apt-get update && sudo apt-get install -y gettext lua5.1
+      - name: Validate source files
+        shell: bash
+        run: |
+          set -eu
+          go install mvdan.cc/sh/v3/cmd/shfmt@v3.11.0
+          "$(go env GOPATH)/bin/shfmt" -d -sr -s \
+            lucky/files/lucky.init lucky/files/lucky-call lucky/files/lucky-watchdog scripts/build-sdk.sh
+          sh -n lucky/files/lucky.init
+          sh -n lucky/files/lucky-call
+          sh -n lucky/files/lucky-watchdog
+          bash -n scripts/build-sdk.sh
+          node -e "const fs=require('fs'); for (const f of process.argv.slice(1)) JSON.parse(fs.readFileSync(f));" \
+            luci-app-lucky/root/usr/share/luci/menu.d/luci-app-lucky.json \
+            luci-app-lucky/root/usr/share/rpcd/acl.d/luci-app-lucky.json
+          node -e "new Function(require('fs').readFileSync(process.argv[1], 'utf8'));" \
+            luci-app-lucky/htdocs/luci-static/resources/view/lucky/config.js
+          node --check luci-app-lucky/htdocs/luci-static/resources/view/lucky/legacy.js
+          luac5.1 -p luci-app-lucky/root/usr/lib/lua/luci/lucky_legacy.lua
+          node scripts/test-lucky-view.js
+          lua5.1 scripts/test-lucky-controller.lua
+          lua5.1 scripts/test-lucky-legacy.lua
+          LUA_PATH='./luci-app-lucky/root/usr/lib/lua/?.lua;;' \
+            lua5.1 scripts/test-lucky-diagnostics.lua --parse-only
+          msgfmt --check --check-compatibility -o /dev/null luci-app-lucky/po/zh_Hans/lucky.po
+          python3 scripts/check-po.py luci-app-lucky/po/zh_Hans/lucky.po \
+            luci-app-lucky/htdocs/luci-static/resources/view/lucky/config.js \
+            luci-app-lucky/htdocs/luci-static/resources/view/lucky/legacy.js \
+            luci-app-lucky/root/usr/lib/lua/luci/view/lucky/legacy.htm
+          python3 scripts/check-build-matrix.py scripts/build-matrix.json
+          python3 scripts/test-lucky-i18n.py
+
+  build:
+    needs: static-checks
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 只编译 aarch64 两个架构。条目写法是「软件包架构-SDK 版本」，也就是官方 SDK 容器的标签。
+        # 25.12 系列可用的标签还有 aarch64_cortex-a53-25.12.6（更新一个补丁版）、
+        # aarch64_cortex-a53-25.12-SNAPSHOT（每日快照）以及分支形式 aarch64_cortex-a53-openwrt-25.12。
+        # OpenWrt 25.12 起包管理器由 opkg 换成 apk，SDK 编出的产物扩展名就是 .apk。
+        sdk:
+          - aarch64_cortex-a53-25.12.5
+          - aarch64_generic-25.12.5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # 两个包各自固定版本，互不影响，再顺手修掉 25.12 下的 PKG_HASH 校验问题：
+      # 1) lucky 主程序固定为 LUCKY_VERSION（默认 2.19.5）。
+      #    仓库 lucky/Makefile 里写的是 PKG_VERSION:=3.5.0，这里在编译前改写掉，
+      #    SDK 就会按目标版本去取上游源码，编出来的包也是这个版本。
+      # 2) luci-app-lucky 界面固定为 LUCI_VERSION（默认 3.0.0）。
+      #    仓库 luci-app-lucky/Makefile 里本来就是 PKG_VERSION:=3.0.0 + PKG_RELEASE:=31，
+      #    这里显式再写一遍，保证界面始终是 3.0.0，不会跟着 lucky 主程序版本走。
+      #    它的 PKG_RELEASE 保持不变（资源文件名由 VERSION-RELEASE 拼成，改动会连带改名）。
+      # 3) OpenWrt 25.12 起 make check 不再接受 PKG_HASH:=skip，会直接报
+      #    "Package HASH check failed" 让构建中止。所以按目标版本的真实压缩包
+      #    算出 sha256 写回 lucky/Makefile。
+      - name: Pin package versions and fix PKG_HASH for OpenWrt 25.12
+        shell: bash
+        env:
+          ARCH: ${{ matrix.sdk }}
+          LUCKY_VERSION: ${{ inputs.lucky_version || '2.19.5' }}
+          LUCI_VERSION: ${{ inputs.luci_version || '3.0.0' }}
+        run: |
+          set -euo pipefail
+          lucky_mf="lucky/Makefile"
+          luci_mf="luci-app-lucky/Makefile"
+          for f in "$lucky_mf" "$luci_mf"; do
+            if [ ! -f "$f" ]; then
+              echo "::error::找不到 $f"
+              exit 1
+            fi
+          done
+
+          if [ -z "${LUCKY_VERSION}" ] || [ -z "${LUCI_VERSION}" ]; then
+            echo "::error::LUCKY_VERSION 或 LUCI_VERSION 为空"
+            exit 1
+          fi
+
+          echo "目标版本: lucky=${LUCKY_VERSION}  luci-app-lucky=${LUCI_VERSION}"
+
+          # 1) 固定主程序版本
+          sed -i "s|^PKG_VERSION:=.*|PKG_VERSION:=${LUCKY_VERSION}|" "$lucky_mf"
+          # 2) 固定界面版本（PKG_RELEASE 不动）
+          sed -i "s|^PKG_VERSION:=.*|PKG_VERSION:=${LUCI_VERSION}|" "$luci_mf"
+
+          echo "--- 修改后：$lucky_mf ---"
+          grep -n -E '^PKG_(VERSION|RELEASE):' "$lucky_mf"
+          echo "--- 修改后：$luci_mf ---"
+          grep -n -E '^PKG_(VERSION|RELEASE):' "$luci_mf"
+
+          # 3) ARCH 形如 aarch64_generic-25.12.5 / aarch64_cortex-a53-25.12.5，
+          #    按前缀映射到上游 lucky release 里的架构名（对应 Makefile 里的 LUCKY_ARCH）。
+          case "$ARCH" in
+            aarch64*) lucky_arch=arm64 ;;
+            i386*)    lucky_arch=i386 ;;
+            x86_64*)  lucky_arch=x86_64 ;;
+            riscv64*) lucky_arch=riscv64 ;;
+            mipsel*)  lucky_arch=mipsle_hardfloat ;;
+            mips*)    lucky_arch=mips_hardfloat ;;
+            arm*)     lucky_arch=armv7 ;;
+            *)
+              echo "::error::未知的软件包架构: $ARCH"
+              exit 1
+              ;;
+          esac
+
+          # 包名规则与 Makefile 里的 PKG_SOURCE 一致：
+          # lucky_$(PKG_VERSION)_Linux_$(LUCKY_ARCH).tar.gz
+          asset="lucky_${LUCKY_VERSION}_Linux_${lucky_arch}.tar.gz"
+          url="https://github.com/gdy666/lucky/releases/download/v${LUCKY_VERSION}/${asset}"
+          echo "上游文件: $url"
+          curl -fL --retry 3 --retry-delay 2 --connect-timeout 15 "$url" -o /tmp/lucky-src.tar.gz
+          hash="$(sha256sum /tmp/lucky-src.tar.gz | awk '{print $1}')"
+          echo "实测 SHA256: $hash"
+
+          # 写回 PKG_HASH
+          sed -i "s|^PKG_HASH:=.*|PKG_HASH:=${hash}|" "$lucky_mf"
+          echo "--- 修改后 ---"
+          grep -n '^PKG_HASH' "$lucky_mf"
+
+      - name: Build with the official OpenWrt SDK action
+        uses: openwrt/gh-action-sdk@f5813d30eeef3534b58ac7e79c5d8842b6035434 # main, pinned 2026-08-09
+        env:
+          ARCH: ${{ matrix.sdk }}
+          BUILD_LOG: 1
+          PACKAGES: lucky luci-app-lucky
+
+      # 这一步只做「报告」，任何情况下都不让 job 失败：
+      # 工作区里没有 bin/ 时给出 warning 说明构建阶段没产出，而不是抛一个 find 报错。
+      - name: Collect built packages
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          echo "workspace: $GITHUB_WORKSPACE"
+          ls -la "$GITHUB_WORKSPACE" || true
+          if [ -d "$GITHUB_WORKSPACE/bin" ]; then
+            echo "--- bin/ subdirectories ---"
+            find "$GITHUB_WORKSPACE/bin" -maxdepth 3 -type d 2>/dev/null | sort || true
+            echo "--- built packages ---"
+            find "$GITHUB_WORKSPACE/bin" -type f \( -name '*.apk' -o -name '*.ipk' \) -printf '%p\t%s bytes\n' 2>/dev/null | sort || true
+          else
+            echo "::warning title=No build output::工作区里没有 bin/ 目录，说明 SDK 构建阶段没有产出软件包，请查看上一步的构建日志。"
+          fi
+
+      # 把要发布的 apk 单独挑到一个目录，并给文件名补上架构后缀。
+      # 25.12 的 apk 文件名本身不带架构（例如 luci-app-acl-26.345.78775~a82301f.apk），
+      # 两个架构编出来会完全同名，直接上传到同一个 release 会互相覆盖，所以这里补后缀区分。
+      # 只挑 lucky 与 luci-app-lucky，编译过程中顺带编出的依赖包不上传。
+      # 此外核对一次产物版本：主程序必须是 LUCKY_VERSION，界面必须是 LUCI_VERSION。
+      - name: Stage release assets
+        if: success()
+        shell: bash
+        env:
+          SDK: ${{ matrix.sdk }}
+          LUCKY_VERSION: ${{ inputs.lucky_version || '2.19.5' }}
+          LUCI_VERSION: ${{ inputs.luci_version || '3.0.0' }}
+        run: |
+          set -euo pipefail
+          arch="${SDK}"
+          arch="${arch%-25.*}"     # aarch64_generic-25.12.5 -> aarch64_generic
+          mkdir -p release-assets
+          if [ ! -d bin ]; then
+            echo "::warning title=No build output::工作区里没有 bin/ 目录，跳过暂存。"
+            exit 0
+          fi
+          mapfile -t all < <(find bin -type f -name '*.apk' | sort)
+          if [ "${#all[@]}" -eq 0 ]; then
+            echo "::warning title=No apk::bin/ 下没有找到 apk，跳过暂存。"
+            exit 0
+          fi
+          n=0
+          for f in "${all[@]}"; do
+            base="$(basename "$f")"
+            case "$base" in
+              lucky-*|luci-app-lucky-*)
+                cp -f "$f" "release-assets/${base%.apk}_${arch}.apk"
+                n=$((n + 1))
+                ;;
+              *)
+                echo "跳过非目标包: $base"
+                ;;
+            esac
+          done
+          echo "已暂存 ${n} 个 apk："
+          ls -l release-assets || true
+
+          # 版本核对：预期是 lucky-<LUCKY_VERSION>-r*.apk 与 luci-app-lucky-<LUCI_VERSION>-r*.apk
+          shopt -s nullglob
+          if compgen -G "release-assets/lucky-${LUCKY_VERSION}-r*_${arch}.apk" >/dev/null; then
+            echo "OK: lucky ${LUCKY_VERSION}"
+          else
+            echo "::warning title=Version mismatch::没有找到 lucky-${LUCKY_VERSION}-r*_${arch}.apk"
+          fi
+          if compgen -G "release-assets/luci-app-lucky-${LUCI_VERSION}-r*_${arch}.apk" >/dev/null; then
+            echo "OK: luci-app-lucky ${LUCI_VERSION}"
+          else
+            echo "::warning title=Version mismatch::没有找到 luci-app-lucky-${LUCI_VERSION}-r*_${arch}.apk"
+          fi
+
+      - name: Upload packages and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-${{ matrix.sdk }}
+          if-no-files-found: warn
+          path: |
+            release-assets/**
+            logs/**
+
+  # 构建成功后自动把 apk 传到 release。
+  release:
+    needs: build
+    # PR 来自 fork，拿不到写权限，跳过。
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: openwrt-*
+          path: artifacts
+
+      # 目标标签优先级：手动运行填写的 release_tag > 本次 push 的标签 >
+      # 与 lucky 版本同名的 v<版本>（默认 v2.19.5）> 仓库里最新的 release >
+      # 全都没有时按 v<版本> 新建，不再报错退出。
+      # 标签只跟 lucky 主程序版本有关，界面版本（3.0.0）不参与标签命名。
+      - name: Resolve target release tag
+        id: target
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          LUCKY_VERSION: ${{ inputs.lucky_version || '2.19.5' }}
+        run: |
+          set -euo pipefail
+          tag=""
+          if [ -n "${INPUT_TAG:-}" ]; then
+            tag="$INPUT_TAG"
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          fi
+          if [ -z "$tag" ]; then
+            # 先看有没有与 lucky 版本同名的 release，例如 v2.19.5。
+            cand="v${LUCKY_VERSION}"
+            if gh release view "$cand" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              tag="$cand"
+            else
+              tag="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1 \
+                --json tagName --jq '.[0].tagName' 2>/dev/null || true)"
+            fi
+          fi
+          # 仓库里一个 release 都没有时（新建仓库、还没发过版），不再报错退出，
+          # 直接回退到 v<版本>，由下一步自动创建这个 release。
+          if [ -z "$tag" ] || [ "$tag" = "null" ]; then
+            tag="v${LUCKY_VERSION}"
+            echo "::notice title=No release::仓库里没有可用 release，本次按 $tag 新建一个。"
+          fi
+          echo "目标 release: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Upload apk to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ ! -d artifacts ]; then
+            echo "::warning title=No artifacts::没有下载到构建构件，跳过上传。"
+            exit 0
+          fi
+          mapfile -t files < <(find artifacts -type f -name '*.apk' | sort)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::warning title=No apk::构件里没有 apk，本次不上传。"
+            exit 0
+          fi
+
+          # release 不存在时直接创建（同时补建同名标签）。
+          # 这里不加 --verify-tag：仓库里通常还没有 v2.19.5 这个标签，
+          # 带上它会在「标签不存在」时直接失败，正是之前报错的原因之一。
+          # 用 GITHUB_TOKEN 建的标签不会再触发本工作流，不会造成重复构建。
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $TAG 不存在，创建它并生成同名标签"
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" --generate-notes
+          fi
+
+          echo "待上传文件："
+          printf '  %s\n' "${files[@]}"
+          # --clobber：同名资产直接覆盖，同一版本重复构建也能跑通。
+          gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+
+          echo "上传完成，当前 release 资产："
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'
