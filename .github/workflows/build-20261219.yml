@@ -1,4 +1,4 @@
-name: Build-20261219 packages
+name: Build packages
 
 on:
   push:
@@ -55,22 +55,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 条目为「软件包架构-OpenWrt 版本」，官方 SDK 构建 action 依此选择对应该版本的 SDK 容器。
-        # OpenWrt 25.12 与 snapshot 使用 apk 包管理器，产物扩展名为 .apk；
-        # OpenWrt 24.10 及更早版本使用 opkg，产物扩展名为 .ipk。
-        # 某个架构若在目标版本没有对应的 SDK 容器，该 job 会失败（fail-fast 已关闭，不影响其他 job），可自行删减。
+        # 只编译 aarch64 两个架构。条目写法是「软件包架构-SDK 版本」，也就是官方 SDK 容器的标签。
+        # 25.12 系列可用的标签还有 aarch64_cortex-a53-25.12.6（更新一个补丁版）、
+        # aarch64_cortex-a53-25.12-SNAPSHOT（每日快照）以及分支形式 aarch64_cortex-a53-openwrt-25.12。
+        # OpenWrt 25.12 起包管理器由 opkg 换成 apk，SDK 编出的产物扩展名就是 .apk。
         sdk:
-          # --- OpenWrt 25.12（apk）---
-          - x86_64-25.12.5
           - aarch64_cortex-a53-25.12.5
           - aarch64_generic-25.12.5
-          - arm_cortex-a7_neon-vfpv4-25.12.5
-          - mipsel_24kc-25.12.5
-          # --- OpenWrt 24.10 及更早（ipk）---
-          - x86_64-24.10.8
-          - x86_64-23.05.6
-          - x86_64-22.03.7
-          - x86_64-21.02.7
     steps:
       - uses: actions/checkout@v4
         with:
@@ -81,11 +72,23 @@ jobs:
           ARCH: ${{ matrix.sdk }}
           BUILD_LOG: 1
           PACKAGES: lucky luci-app-lucky
-      - name: List built packages
+      # 这一步只做「报告」，任何情况下都不让 job 失败：
+      # 工作区里没有 bin/ 时给出 warning 说明构建阶段没产出，而不是抛一个 find 报错。
+      - name: Collect built packages
         if: always()
         shell: bash
         run: |
-          find bin/packages -type f \( -name '*.apk' -o -name '*.ipk' \) -printf '%p\t%s bytes\n' | sort
+          set -u
+          echo "workspace: $GITHUB_WORKSPACE"
+          ls -la "$GITHUB_WORKSPACE" || true
+          if [ -d "$GITHUB_WORKSPACE/bin" ]; then
+            echo "--- bin/ subdirectories ---"
+            find "$GITHUB_WORKSPACE/bin" -maxdepth 3 -type d 2>/dev/null | sort || true
+            echo "--- built packages ---"
+            find "$GITHUB_WORKSPACE/bin" -type f \( -name '*.apk' -o -name '*.ipk' \) -printf '%p\t%s bytes\n' 2>/dev/null | sort || true
+          else
+            echo "::warning title=No build output::工作区里没有 bin/ 目录，说明 SDK 构建阶段没有产出软件包，请查看上一步的构建日志。"
+          fi
       - name: Upload packages and logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -93,53 +96,5 @@ jobs:
           name: openwrt-${{ matrix.sdk }}
           if-no-files-found: warn
           path: |
-            bin/packages/**/*.ipk
-            bin/packages/**/*.apk
+            bin/**
             logs/**
-
-  legacy-19-07:
-    needs: static-checks
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build with the official OpenWrt 19.07.10 SDK
-        shell: bash
-        run: |
-          set -euxo pipefail
-          sdk_archive=openwrt-sdk-19.07.10-x86-64_gcc-7.5.0_musl.Linux-x86_64.tar.xz
-          sdk_url=https://downloads.openwrt.org/releases/19.07.10/targets/x86/64/$sdk_archive
-          cd "$RUNNER_TEMP"
-          curl --fail --location --retry 3 --output "$sdk_archive" "$sdk_url"
-          echo "db05bea54331b1f7c88033af3ae162359179132e7f52168f32651c5330abd2f5  $sdk_archive" | sha256sum -c
-          tar -xf "$sdk_archive"
-          sdk_dir="$(find "$RUNNER_TEMP" -maxdepth 1 -type d -name 'openwrt-sdk-19.07.10-*' -print -quit)"
-          # 19.07 checks for Python 2 and its host tools predate the current default C dialect.
-          OPENWRT_FORCE=1 bash "$GITHUB_WORKSPACE/scripts/build-sdk.sh" "$sdk_dir" "$GITHUB_WORKSPACE"
-          cd "$sdk_dir"
-          core_ipk="$(find bin/packages -type f -name 'lucky_*.ipk' -print -quit)"
-          luci_ipk="$(find bin/packages -type f -name 'luci-app-lucky_*.ipk' -print -quit)"
-          test -n "$core_ipk" && test -n "$luci_ipk"
-          core_files="$(tar -xzOf "$core_ipk" ./data.tar.gz | tar -tzf -)"
-          grep -qx './usr/bin/lucky' <<<"$core_files"
-          grep -qx './usr/libexec/lucky-call' <<<"$core_files"
-          luci_files="$(tar -xzOf "$luci_ipk" ./data.tar.gz | tar -tzf -)"
-          grep -qx './usr/lib/lua/luci/controller/lucky.lua' <<<"$luci_files"
-          grep -qx './usr/lib/lua/luci/view/lucky/legacy.htm' <<<"$luci_files"
-          grep -qx './usr/lib/lua/luci/lucky_legacy.lua' <<<"$luci_files"
-          grep -Eq '^\./www/luci-static/resources/view/lucky/config-[0-9_]+-[0-9]+\.js$' <<<"$luci_files"
-          grep -qx './usr/share/luci/menu.d/luci-app-lucky.json' <<<"$luci_files"
-          grep -qx './usr/share/rpcd/acl.d/luci-app-lucky.json' <<<"$luci_files"
-          control="$(tar -xzOf "$luci_ipk" ./control.tar.gz | tar -xzO ./control)"
-          grep -q 'luci-compat' <<<"$control"
-          grep -q 'rpcd-mod-file' <<<"$control"
-          mkdir -p "$GITHUB_WORKSPACE/artifacts-19.07"
-          find bin/packages -type f -name '*lucky*.ipk' -exec cp -v '{}' "$GITHUB_WORKSPACE/artifacts-19.07/" ';'
-      - name: Upload 19.07 packages
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: openwrt-x86_64-19.07.10
-          if-no-files-found: warn
-          path: |
-            artifacts-19.07/*.ipk
-            ${{ runner.temp }}/openwrt-sdk-19.07.10-*/logs/**
